@@ -48,11 +48,20 @@ class BaseService
     //商户API私钥
     protected $merchantPrivateKeyInstance;
 
-    //微信支付公钥/平台证书
+    //微信支付公钥/平台证书（发起请求时使用，平台证书取最新生效的）
     protected $platformPublicKeyInstance;
+
+    //所有可用的平台证书 [序列号 => ['key' => 公钥, 'time' => 生效时间]]
+    protected $platformCertificates = [];
 
     //是否国际版商户
     private $isGlobal = false;
+
+    //是否使用微信支付公钥模式
+    private $usePublicKey = false;
+
+    //是否已加载过平台证书
+    private $platformCertificateLoaded = false;
 
     private $download_cert = false;
 
@@ -139,69 +148,160 @@ class BaseService
         if (!$this->platformPublicKeyInstance) {
             throw new Exception("微信支付公钥错误");
         }
+        $this->usePublicKey = true;
     }
 
     /**
-     * 加载微信支付平台证书
+     * 加载微信支付平台证书（本地缓存文件可包含多个证书）
      * @throws Exception
      */
     private function loadPlatformCertificate()
     {
+        $this->platformCertificateLoaded = true;
         if (!empty($this->platformCertificateFilePath) && file_exists($this->platformCertificateFilePath)) {
-            $certificate = file_get_contents($this->platformCertificateFilePath);
-            $this->platformPublicKeyInstance = openssl_pkey_get_public($certificate);
-            if ($this->platformPublicKeyInstance) {
-                $cert_info = openssl_x509_parse($certificate);
-                if ($cert_info && isset($cert_info['serialNumberHex'])) {
-                    $this->platformCertificateSerial = $cert_info['serialNumberHex'];
-                }
-            } else {
+            $certificates = $this->parseCertificates((string)file_get_contents($this->platformCertificateFilePath));
+            if (empty($certificates)) {
                 throw new Exception("微信支付平台证书错误");
             }
+            $this->addPlatformCertificates($certificates);
         } else {
             $this->downloadCertificate();
         }
     }
 
     /**
-     * 下载微信支付平台证书
+     * 下载微信支付平台证书（保存全部可用证书）
      * @throws Exception
      */
     private function downloadCertificate()
     {
+        $this->platformCertificateLoaded = true;
         $result = $this->execute('GET', $this->isGlobal ? '/v3/global/certificates' : '/v3/certificates');
-        $effective_time = 0;
-        $encert = null;
+        $certificates = [];
         if (isset($result['data']) && is_array($result['data'])) {
             foreach ($result['data'] as $item) {
-                $time = isset($item['effective_time']) ? strtotime($item['effective_time']) : false;
-                if ($time !== false && $time > $effective_time && isset($item['encrypt_certificate'])) {
-                    $effective_time = $time;
-                    $encert = $item['encrypt_certificate'];
+                if (!isset($item['encrypt_certificate']) || !is_array($item['encrypt_certificate'])) continue;
+                $encert = $item['encrypt_certificate'];
+                $certificate = $this->decryptToString($encert['ciphertext'] ?? '', $encert['nonce'] ?? '', $encert['associated_data'] ?? '');
+                if (!$certificate) {
+                    throw new Exception('微信支付平台证书解密失败');
                 }
+                $parsed = $this->parseCertificates($certificate);
+                if (empty($parsed)) continue;
+                $certificates[] = $parsed[0];
             }
         }
-        if (!$encert) {
+        if (empty($certificates)) {
             throw new Exception('微信支付平台证书获取失败');
         }
 
-        $certificate = $this->decryptToString($encert['ciphertext'] ?? '', $encert['nonce'] ?? '', $encert['associated_data'] ?? '');
-        if (!$certificate) {
-            throw new Exception('微信支付平台证书解密失败');
+        //按生效时间倒序保存，最新的证书在前
+        usort($certificates, function ($a, $b) {
+            return $b['time'] <=> $a['time'];
+        });
+        if (!empty($this->platformCertificateFilePath)) {
+            $content = implode("\n", array_column($certificates, 'pem')) . "\n";
+            if (!file_put_contents($this->platformCertificateFilePath, $content)) {
+                throw new Exception('微信支付平台证书保存失败，可能无文件写入权限');
+            }
         }
-        if (!empty($this->platformCertificateFilePath) && !file_put_contents($this->platformCertificateFilePath, $certificate)) {
-            throw new Exception('微信支付平台证书保存失败，可能无文件写入权限');
-        }
-        //从证书解析公钥与序列号
-        $this->platformPublicKeyInstance = openssl_x509_read($certificate);
-        if (!$this->platformPublicKeyInstance) {
-            throw new Exception("微信支付平台证书错误");
-        }
-        $cert_info = openssl_x509_parse($certificate);
-        if ($cert_info && isset($cert_info['serialNumberHex'])) {
-            $this->platformCertificateSerial = $cert_info['serialNumberHex'];
-        }
+        $this->addPlatformCertificates($certificates);
         $this->download_cert = true;
+    }
+
+    /**
+     * 解析PEM内容中的所有平台证书
+     * @param string $content PEM内容
+     * @return array [['serial' => 序列号, 'key' => 公钥, 'time' => 生效时间, 'pem' => 证书内容], ...]
+     */
+    private function parseCertificates(string $content): array
+    {
+        $certificates = [];
+        if (!preg_match_all('/-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----/s', $content, $matches)) {
+            return $certificates;
+        }
+        foreach ($matches[0] as $pem) {
+            $cert_info = openssl_x509_parse($pem);
+            if (!$cert_info || empty($cert_info['serialNumberHex'])) continue;
+            $publicKey = openssl_pkey_get_public($pem);
+            if (!$publicKey) continue;
+            $certificates[] = [
+                'serial' => (string)$cert_info['serialNumberHex'],
+                'key' => $publicKey,
+                'time' => (int)($cert_info['validFrom_time_t'] ?? 0),
+                'pem' => $pem,
+            ];
+        }
+        return $certificates;
+    }
+
+    /**
+     * 添加平台证书，并将最新生效的证书设为发起请求时使用的证书
+     * @param array $certificates parseCertificates返回的证书列表
+     */
+    private function addPlatformCertificates(array $certificates)
+    {
+        foreach ($certificates as $cert) {
+            $this->platformCertificates[$cert['serial']] = ['key' => $cert['key'], 'time' => $cert['time']];
+        }
+        //微信支付公钥模式下，发起请求仍使用微信支付公钥
+        if ($this->usePublicKey) return;
+
+        $latestSerial = null;
+        $latestTime = -1;
+        foreach ($this->platformCertificates as $serial => $cert) {
+            if ($cert['time'] > $latestTime) {
+                $latestTime = $cert['time'];
+                $latestSerial = (string)$serial;
+            }
+        }
+        if ($latestSerial !== null) {
+            $this->platformCertificateSerial = $latestSerial;
+            $this->platformPublicKeyInstance = $this->platformCertificates[$latestSerial]['key'];
+        }
+    }
+
+    /**
+     * 根据序列号查找已加载的微信支付公钥/平台证书公钥
+     * @param string $serial 微信支付公钥ID/平台证书序列号
+     * @return mixed|null
+     */
+    private function findPlatformPublicKey(string $serial)
+    {
+        if ($this->usePublicKey && $serial === (string)$this->platformCertificateSerial) {
+            return $this->platformPublicKeyInstance;
+        }
+        if (isset($this->platformCertificates[$serial])) {
+            return $this->platformCertificates[$serial]['key'];
+        }
+        return null;
+    }
+
+    /**
+     * 根据序列号获取验签用的公钥，本地没有时自动加载/下载平台证书
+     * @param string $serial 微信支付公钥ID/平台证书序列号
+     * @return mixed
+     * @throws Exception
+     */
+    protected function getVerifyPublicKey(string $serial)
+    {
+        $publicKey = $this->findPlatformPublicKey($serial);
+        if ($publicKey) return $publicKey;
+
+        if (substr($serial, 0, 11) == 'PUB_KEY_ID_') {
+            throw new Exception('微信支付公钥ID不匹配');
+        }
+        if (!$this->platformCertificateLoaded) {
+            $this->loadPlatformCertificate();
+            $publicKey = $this->findPlatformPublicKey($serial);
+            if ($publicKey) return $publicKey;
+        }
+        if (!$this->download_cert) {
+            $this->downloadCertificate();
+            $publicKey = $this->findPlatformPublicKey($serial);
+            if ($publicKey) return $publicKey;
+        }
+        throw new Exception('平台证书序列号不匹配');
     }
 
 
@@ -314,33 +414,17 @@ class BaseService
      */
     protected function checkResponseSign(string $body, string $header): bool
     {
-        if (!$this->platformPublicKeyInstance) return false;
-
         $signature = $this->getHeaderValue($header, 'Wechatpay-Signature');
         $nonce = $this->getHeaderValue($header, 'Wechatpay-Nonce');
         $timestamp = $this->getHeaderValue($header, 'Wechatpay-Timestamp');
         $serial = $this->getHeaderValue($header, 'Wechatpay-Serial');
 
         if ($signature === '' || $nonce === '' || $timestamp === '' || $serial === '') return false;
-        if ($serial !== (string)$this->platformCertificateSerial) {
-            if (substr($serial, 0, 11) == 'PUB_KEY_ID_') {
-                throw new Exception('微信支付公钥ID不匹配');
-            } else {
-                if (substr((string)$this->platformCertificateSerial, 0, 11) == 'PUB_KEY_ID_') {
-                    $this->loadPlatformCertificate();
-                }
-                if ($serial !== (string)$this->platformCertificateSerial) {
-                    if (!$this->download_cert) {
-                        $this->downloadCertificate();
-                    }
-                    if ($serial !== (string)$this->platformCertificateSerial) {
-                        throw new Exception('平台证书序列号不匹配');
-                    }
-                }
-            }
-        }
 
-        return $this->checkSign($timestamp, $nonce, $body, $signature);
+        //根据返回的序列号自动选择对应的微信支付公钥/平台证书
+        $publicKey = $this->getVerifyPublicKey($serial);
+
+        return $this->checkSign($timestamp, $nonce, $body, $signature, $publicKey);
     }
 
     /**
@@ -363,12 +447,15 @@ class BaseService
      * @param string $nonce 应答随机串
      * @param string $body 应答报文主体
      * @param string $signature 应答签名
+     * @param mixed $publicKey 验签公钥，为空时使用当前微信支付公钥/平台证书
      * @return bool
      */
-    protected function checkSign(string $timestamp, string $nonce, string $body, string $signature): bool
+    protected function checkSign(string $timestamp, string $nonce, string $body, string $signature, $publicKey = null): bool
     {
+        if (!$publicKey) $publicKey = $this->platformPublicKeyInstance;
+        if (!$publicKey) return false;
         $message = $timestamp . "\n" . $nonce . "\n" . $body . "\n";
-        $result = openssl_verify($message, base64_decode($signature), $this->platformPublicKeyInstance, OPENSSL_ALGO_SHA256);
+        $result = openssl_verify($message, base64_decode($signature), $publicKey, OPENSSL_ALGO_SHA256);
         return $result === 1;
     }
 
@@ -419,21 +506,11 @@ class BaseService
         if ($inWechatpaySignature === '' || $inWechatpayTimestamp === '' || $inWechatpaySerial === '' || $inWechatpayNonce === '') {
             throw new Exception('缺少签名信息');
         }
-        if ((string)$this->platformCertificateSerial !== $inWechatpaySerial) {
-            if (substr($inWechatpaySerial, 0, 11) == 'PUB_KEY_ID_') {
-                throw new Exception('微信支付公钥ID不匹配');
-            } else {
-                if (substr((string)$this->platformCertificateSerial, 0, 11) == 'PUB_KEY_ID_') {
-                    $this->loadPlatformCertificate();
-                }
-                if ($inWechatpaySerial !== (string)$this->platformCertificateSerial) {
-                    throw new Exception('平台证书序列号不匹配');
-                }
-            }
-        }
+        // 根据回调的序列号自动选择对应的微信支付公钥/平台证书
+        $publicKey = $this->getVerifyPublicKey($inWechatpaySerial);
 
-        // 使用平台API证书验签
-        if (!$this->checkSign($inWechatpayTimestamp, $inWechatpayNonce, $inBody, $inWechatpaySignature)) {
+        // 使用微信支付公钥/平台证书验签
+        if (!$this->checkSign($inWechatpayTimestamp, $inWechatpayNonce, $inBody, $inWechatpaySignature, $publicKey)) {
             throw new Exception('签名校验失败');
         }
 
